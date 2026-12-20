@@ -1,0 +1,32 @@
+# Python virtual environment & bytecode
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local runtime data (API keys, SQLite memory, browser profiles, logs, cache, PID)
+data/
+config.json
+.env
+.env.*
+
+# Backups, logs & temporary files
+*.bak
+*.bak-*
+*.tmp
+*.log
+*.pid
+*.lnk
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

@@ -142,12 +142,40 @@ _TOOL_GROUPS = {
         {"take_note", "search_notes", "remember_fact", "forget_fact", "list_facts"},
     ),
     "clipboard_files": (
-        re.compile(r"\b(clipboard|paste|copy|copied|find|search|file|files|folder|downloads|documents|desktop|pictures|videos|music|onedrive)\b", re.I),
-        {"clipboard_get", "clipboard_set", "search_files"},
+        re.compile(
+            r"\b(clipboard|paste|copy|copied|find|search|file|files|folder|directory|"
+            r"rename|move|delete|remove|trash|recycle|organize|clean\s+up|sort\s+(?:files|downloads|desktop)|"
+            r"pdf|document|create\s+(?:a\s+)?pdf|read\s+(?:the\s+)?pdf|summarize\s+(?:the\s+)?pdf|"
+            r"downloads|documents|desktop|pictures|videos|music|onedrive)\b",
+            re.I,
+        ),
+        {"clipboard_get", "clipboard_set", "search_files", "rename_file", "move_file", "delete_file", "organize_folder", "read_pdf", "create_pdf", "open_folder"},
+    ),
+    "research": (
+        re.compile(
+            r"\b(research|paper|papers|arxiv|study|studies|journal|citation|sources|links|"
+            r"web\s+search|search\s+the\s+web|look\s+up|summarize|summary|fetch|article|webpage|url|http|https)\b",
+            re.I,
+        ),
+        {"web_search", "fetch_page", "search_papers", "create_pdf", "take_note"},
     ),
     "screen": (
         re.compile(r"\b(screen|screenshot|display|what(?:'s|\s+is)\s+on\s+my\s+screen|look\s+at\s+(?:my\s+)?screen|read\s+this|explain\s+this|error\s+on|what\s+am\s+i\s+looking\s+at)\b", re.I),
         {"analyze_screen"},
+    ),
+    "brain": (
+        re.compile(
+            r"\b(switch\s+(?:to|brain|model|provider)|use\s+(?:local|offline|ollama|groq|gemini|openrouter|nemotron|nvidia|cloud|api|hybrid)|"
+            r"go\s+(?:local|offline|cloud)|local\s+(?:mode|brain|model)|offline\s+mode|cloud\s+(?:mode|brain)|"
+            r"stop\s+using\s+(?:the\s+)?(?:api|cloud|groq|nemotron|gemini|internet)|don'?t\s+use\s+(?:the\s+)?(?:api|cloud|internet)|"
+            r"run\s+(?:only\s+)?on\s+(?:my\s+)?laptop|change\s+(?:brain|model|provider))\b",
+            re.I,
+        ),
+        {"switch_brain"},
+    ),
+    "stop": (
+        re.compile(r"\b(stop\s+everything|abort\s+everything|cancel\s+everything|halt\s+everything|stop\s+all|abort\s+all|cancel\s+all)\b", re.I),
+        {"stop_everything"},
     ),
 }
 
@@ -187,6 +215,13 @@ def is_stt_hallucination(text: str) -> bool:
     if not s or not re.search(r"[A-Za-z0-9]", s):
         return True
     return bool(_HALLUCINATIONS.match(s))
+
+
+_STOP_ALL_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:stop|abort|cancel|halt)\s+(?:everything|all(?:\s+tasks|\s+actions)?|right\s+now)(?:\s+and\s+(?:cancel\s+)?timers?)?[.!\s]*$",
+    re.I,
+)
+_RETRY_SAFE_TOOLS = {"get_weather", "daily_briefing", "web_search", "fetch_page", "search_papers"}
 
 
 def select_tool_schemas(text: str, all_schemas: list[dict], gating_enabled: bool = True) -> list[dict]:
@@ -342,7 +377,13 @@ class Jarvis:
         self._barge_fired: asyncio.Event | None = None
 
         self.pending_power: str | None = None
+        self.pending_action: dict | None = None
         self._pending_reasked = False
+        self.current_step = "Idle"
+        self.activity: collections.deque[dict] = collections.deque(maxlen=120)
+        self._activity_lock = threading.Lock()
+        self._text_lock = asyncio.Lock() if False else threading.Lock()
+        self._ptt_held = False
         self.timers: list[threading.Timer] = []
         self.tray = None
         self.control_server = None
@@ -411,7 +452,65 @@ class Jarvis:
         except asyncio.QueueFull:
             pass
 
-    # ------------------------------------------------------------------ mute key (F9)
+    # ------------------------------------------------------------------ live activity feed
+    def _record_activity(self, kind: str, summary: str, detail: str = "", status: str = "info"):
+        ev = {
+            "ts": datetime.datetime.now().strftime("%H:%M:%S"),
+            "kind": kind,
+            "status": status,
+            "summary": str(summary)[:180],
+            "detail": str(detail)[:400],
+        }
+        with self._activity_lock:
+            self.activity.append(ev)
+
+    def get_activity(self, limit: int = 50) -> list[dict]:
+        with self._activity_lock:
+            items = list(self.activity)
+        return items[-max(1, min(120, int(limit or 50))) :]
+
+    def request_confirmation(self, kind: str, summary: str, question: str, execute) -> str:
+        """Register any sensitive action (send/delete/buy/run/power) for spoken yes/no confirmation."""
+        self.pending_action = {
+            "kind": kind,
+            "summary": summary,
+            "question": question,
+            "execute": execute,
+        }
+        self._pending_reasked = False
+        self.current_step = f"Awaiting confirmation: {summary}"
+        self._record_activity("confirm", f"Confirmation requested: {summary}", question, status="pending_confirm")
+        return (
+            f"Confirmation required: {summary} has NOT been executed yet. "
+            f"Ask the user out loud: {question}"
+        )
+
+    def halt_everything(self, include_timers: bool = False, speak: bool = True) -> str:
+        """Emergency stop: halt speech, LLM, active turn, pending confirmation, and optionally timers."""
+        self._cancel_active_turn("stop-everything")
+        had_pending = self.pending_action is not None or self.pending_power is not None
+        self.pending_action = None
+        self.pending_power = None
+        self._pending_reasked = False
+        cancelled_timers = self.cancel_timers() if include_timers else 0
+        self.current_step = "Stopped everything"
+        self.state = "muted" if self.muted else "listening"
+        parts = ["Stopped active speech and tasks"]
+        if had_pending:
+            parts.append("cleared pending confirmation")
+        if cancelled_timers:
+            parts.append(f"cancelled {cancelled_timers} timer(s)")
+        msg = ", ".join(parts) + "."
+        self._record_activity("stop", "Emergency stop", msg, status="ok")
+        self.log(f"HALT ALL: {msg}")
+        if speak and self.tts is not None:
+            try:
+                self.tts.speak("Stopped.")
+            except Exception:
+                pass
+        return msg
+
+    # ------------------------------------------------------------------ mute key (F9 / PTT)
     def _install_mute_key(self):
         key = str(self.cfg.get("mute_key") or self.cfg.get("ptt_key") or "").strip().lower()
         if not key:
@@ -423,14 +522,22 @@ class Jarvis:
                 if self._mute_key_down:
                     return
                 self._mute_key_down = True
+                if str(self.cfg.get("listen_mode") or "always_on").lower() == "ptt":
+                    self._ptt_held = True
+                    self.state = "listening"
+                    if self.tts is not None and self.tts.playing_audio():
+                        self._cancel_active_turn_threadsafe("ptt-barge-in")
+                    return
                 self.toggle_mute()
 
             def _on_release(_e):
                 self._mute_key_down = False
+                if str(self.cfg.get("listen_mode") or "always_on").lower() == "ptt":
+                    self._ptt_held = False
 
             keyboard.on_press_key(key, _on_press, suppress=False)
             keyboard.on_release_key(key, _on_release, suppress=False)
-            self.log(f"Mute key: press {key.upper()} to mute / unmute")
+            self.log(f"Hotkey bound: {key.upper()} (mute toggle in always_on/wake_word, hold to talk in ptt)")
         except Exception as exc:  # noqa: BLE001
             self.log(f"Mute key hook failed ({exc}); use the tray icon or Jarvis Control window")
 
@@ -543,6 +650,9 @@ class Jarvis:
         if assistant_text:
             self.memory.add_message("assistant", assistant_text)
             self.log(f"JARVIS: {assistant_text[:300]!r}")
+            self._record_activity("assistant", assistant_text, "", status="interrupted" if turn.interrupted else "ok")
+        if self._active_turn is turn and not (self.pending_action or self.pending_power):
+            self.current_step = "Idle"
 
     # ------------------------------------------------------------------ helpers used by tools
     def _speak_sentence(self, sentence: str, turn: _TurnState | None = None):
@@ -623,9 +733,14 @@ USING TOOLS - THIS IS CRITICAL:
 - Anything about the current screen -> analyze_screen. Do NOT call analyze_screen unless the user asks what is on the screen.
 - Websites & web searches -> open_url (current tab; new_tab=true only if asked). open_app is only for installed programs.
 - Drives, folders, and File Explorer ("open C drive", "go inside C drive", "open Downloads", "open This PC") -> open_folder. Never click blindly inside File Explorer.
+- File management -> search_files, rename_file, move_file, delete_file (Recycle Bin, asks confirmation), organize_folder (preview with dry_run=true first; dry_run=false asks confirmation).
+- PDFs -> read_pdf (extract text to summarize/answer), create_pdf (save clean formatted PDF in Documents).
+- Headless research & web summaries -> web_search (no browser needed), fetch_page (read article URL), search_papers (arXiv API; save_as writes .md/.pdf in Documents).
 - Playing a specific YouTube video ("play X on YouTube", "watch X") -> youtube_play. Never call youtube_play unless the user explicitly asks to play/watch something.
 - Clicking a video already visible on screen ("click the second video", "open the first video") -> browser_control click "second video" (do NOT use analyze_screen unless asked what is on screen).
-- Never claim you clicked, opened, navigated, or played something unless the tool returned success in THIS turn. If a tool failed or found 0 items, say so honestly.
+- Switching brain/model/provider ("switch to local", "use Groq", "go offline mode", "use Nemotron") -> switch_brain.
+- Emergency stop ("stop everything", "abort all") -> stop_everything.
+- Never claim you clicked, opened, navigated, sent, deleted, or played something unless the tool returned success in THIS turn. If a tool failed or found 0 items, say so honestly.
 - Pausing, resuming, or seeking the video already open -> browser_control pause/resume/toggle_play/seek (or media_control). Never reload via youtube_play/open_url.
 - Clicking links/buttons, typing into web fields, scrolling, tabs, reading page text -> browser_control.
 - Desktop apps/windows/mouse/keyboard outside web pages -> computer_control.
@@ -662,72 +777,125 @@ Saved notes: {notes_n}.
             action = str(args.get("action", "")).lower()
             if action in POWER_DANGEROUS:
                 self.pending_power = action
-                self._pending_reasked = False
-                return (
-                    f"Confirmation required: {action} has NOT been executed yet. The system will ask the user "
-                    "and handle it. Ask the user to confirm out loud in one short sentence, and do not claim it is done."
+                return self.request_confirmation(
+                    kind=f"power:{action}",
+                    summary=f"{action} laptop",
+                    question=POWER_QUESTIONS[action],
+                    execute=lambda a=action: tools_mod.do_power(a),
                 )
 
         async def _call():
             return await asyncio.to_thread(tool["func"], self, **args)
 
-        task = asyncio.create_task(_call())
-        if tool["slow"]:
-            done, _ = await asyncio.wait({task}, timeout=1.1)
-            cancelled = turn is not None and turn.cancel.is_set()
-            if not done and not self._ack_played_turn and not cancelled and not (self._barge_fired and self._barge_fired.is_set()):
-                self._ack_played_turn = True
-                try:
-                    self.tts.ack("random")
-                except Exception:
-                    pass
-        try:
-            result = await task
-        except asyncio.CancelledError:
-            return "Cancelled because the user spoke."
-        except TypeError as exc:
-            return f"Bad or missing arguments for {name}: {exc}"
-        except Exception as exc:  # noqa: BLE001
-            return f"Tool {name} failed: {exc}"
-        return str(result)
+        self.current_step = f"Running {name}"
+        self._record_activity("tool_call", f"Calling {name}", json.dumps(args, ensure_ascii=False)[:300], status="running")
+        attempts = 2 if name in _RETRY_SAFE_TOOLS else 1
+        last_err = None
+        t_tool = time.perf_counter()
+        for attempt in range(attempts):
+            task = asyncio.create_task(_call())
+            if tool["slow"] and attempt == 0:
+                done, _ = await asyncio.wait({task}, timeout=1.1)
+                cancelled = turn is not None and turn.cancel.is_set()
+                if not done and not self._ack_played_turn and not cancelled and not (self._barge_fired and self._barge_fired.is_set()):
+                    self._ack_played_turn = True
+                    try:
+                        self.tts.ack("random")
+                    except Exception:
+                        pass
+            try:
+                result = await task
+                res_s = str(result)
+                ms = int((time.perf_counter() - t_tool) * 1000)
+                failed = any(
+                    res_s.lower().startswith(p)
+                    for p in ("couldn't", "could not", "failed", "tool ", "bad or missing", "unknown ", "no video", "no window")
+                )
+                if failed and attempt + 1 < attempts:
+                    self._record_activity("retry", f"Retrying {name}", res_s[:200], status="running")
+                    await asyncio.sleep(0.35)
+                    continue
+                self._record_activity(
+                    "tool_result",
+                    f"{name} ({ms} ms)",
+                    res_s[:300],
+                    status="error" if failed else "ok",
+                )
+                return res_s
+            except asyncio.CancelledError:
+                self._record_activity("tool_result", f"{name} cancelled", "Interrupted by user", status="cancelled")
+                return "Cancelled because the user spoke."
+            except TypeError as exc:
+                msg = f"Bad or missing arguments for {name}: {exc}"
+                self._record_activity("tool_result", f"{name} arg error", msg, status="error")
+                return msg
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+                if attempt + 1 < attempts:
+                    self._record_activity("retry", f"Retrying {name}", str(exc)[:200], status="running")
+                    await asyncio.sleep(0.35)
+                    continue
+        msg = f"Tool {name} failed: {last_err}"
+        self._record_activity("tool_result", f"{name} failed", msg, status="error")
+        return msg
 
     async def _handle_pending(self, text: str) -> bool:
-        """Handle the yes/no answer to a pending power confirmation."""
-        if not self.pending_power:
+        """Handle the yes/no answer to any pending confirmation (power, send, delete, buy, run)."""
+        if self.pending_action is None and self.pending_power:
+            a = self.pending_power
+            self.pending_action = {
+                "kind": f"power:{a}",
+                "summary": f"{a} laptop",
+                "question": POWER_QUESTIONS[a],
+                "execute": lambda act=a: tools_mod.do_power(act),
+            }
+        pending = self.pending_action
+        if not pending:
             return False
-        action = self.pending_power
         t = text.lower()
         yes = bool(re.search(r"\b(yes|yeah|yep|yup|sure|confirm|confirmed|do it|go ahead|please do|affirmative|go for it|proceed)\b", t))
         no = bool(re.search(r"\b(no|nope|nah|cancel|stop|don'?t|do not|abort|negative|never ?mind|forget it)\b", t))
         if no and yes:
-            # Conflicting answer (e.g. "no, actually yes"): re-ask once, never guess.
             if not self._pending_reasked:
                 self._pending_reasked = True
-                reply = f"I heard both yes and no. {POWER_QUESTIONS[action]} Please answer just yes or no."
+                reply = f"I heard both yes and no. {pending['question']} Please answer just yes or no."
             else:
+                self.pending_action = None
                 self.pending_power = None
                 self._pending_reasked = False
                 reply = "I'll leave it as it is."
+                self._record_activity("confirm", f"Dropped: {pending['summary']}", "Conflicting reply twice", status="cancelled")
         elif no:
+            self.pending_action = None
             self.pending_power = None
             self._pending_reasked = False
             reply = "Cancelled."
+            self._record_activity("confirm", f"Cancelled: {pending['summary']}", "", status="cancelled")
         elif yes:
+            self.pending_action = None
             self.pending_power = None
             self._pending_reasked = False
-            reply = tools_mod.do_power(action)
-            self.log(f"confirmed power action {action}: {reply}")
+            try:
+                reply = str(await asyncio.to_thread(pending["execute"]))
+                self._record_activity("confirm", f"Executed: {pending['summary']}", reply, status="ok")
+            except Exception as exc:  # noqa: BLE001
+                reply = f"Failed to execute {pending['summary']}: {exc}"
+                self._record_activity("confirm", f"Failed: {pending['summary']}", reply, status="error")
+            self.log(f"confirmed action {pending['kind']}: {reply}")
         elif not self._pending_reasked:
             self._pending_reasked = True
-            reply = f"Just to be sure: {POWER_QUESTIONS[action]} Please answer yes or no."
+            reply = f"Just to be sure: {pending['question']} Please answer yes or no."
         else:
+            self.pending_action = None
             self.pending_power = None
             self._pending_reasked = False
             reply = "I'll leave it as it is."
+            self._record_activity("confirm", f"Dropped: {pending['summary']}", "Unclear reply twice", status="cancelled")
         self.memory.add_message("user", text)
         self.memory.add_message("assistant", reply)
         self.log(f"JARVIS: {reply!r}")
-        self.tts.speak(reply)
+        if self.tts is not None:
+            self.tts.speak(reply)
         return True
 
     async def _respond(self, text: str, turn: _TurnState | None = None):
@@ -805,8 +973,13 @@ Saved notes: {notes_n}.
                     if name == "power_action" and str(args.get("action", "")).lower() in POWER_DANGEROUS:
                         action = str(args.get("action", "")).lower()
                         self.pending_power = action
-                        self._pending_reasked = False
                         pending_q = POWER_QUESTIONS[action]
+                        self.request_confirmation(
+                            kind=f"power:{action}",
+                            summary=f"{action} laptop",
+                            question=pending_q,
+                            execute=lambda a=action: tools_mod.do_power(a),
+                        )
                         self.log(f"tool power_action({action}) -> awaiting spoken confirmation")
                         continue
                     kw_gate = _TOOL_KEYWORDS.get(name)
@@ -886,7 +1059,16 @@ Saved notes: {notes_n}.
                     self.log(f"USER ({dur:.1f}s audio, stt {stt_s:.2f}s): [ignored noise/humming: {text!r}]")
                 return
             self.log(f"USER ({dur:.1f}s audio, stt {stt_s:.2f}s): {text!r}")
+            self._record_activity("user", text, f"voice ({dur:.1f}s audio, stt {stt_s:.2f}s)", status="ok")
+            if _STOP_ALL_RE.match(text):
+                self.halt_everything(include_timers="timer" in text.lower(), speak=True)
+                return
+            # In wake_word mode, ignore utterances that didn't call Jarvis (unless answering a confirmation)
+            if str(self.cfg.get("listen_mode") or "always_on").lower() == "wake_word" and not had_wake and not self.pending_action and not self.pending_power:
+                self.log(f"USER (wake_word mode, ignored without wake word): {text!r}")
+                return
             turn.user_text = text
+            self.current_step = f"Thinking ({self.llm._provider_chain()[0]})"
             if await self._handle_pending(text):
                 return
             await self._respond(text, turn)
@@ -906,6 +1088,67 @@ Saved notes: {notes_n}.
                 if not self.muted and not self.tts.busy() and not self.speech_active:
                     self.state = "listening"
                 self._active_turn = None
+
+    def submit_text_sync(self, text: str, speak: bool = True, timeout: float = 45.0) -> dict:
+        """Run a typed command through the exact same pipeline as voice (called from Admin Panel)."""
+        clean = (text or "").strip()
+        if not clean:
+            return {"ok": False, "error": "Empty message."}
+        if _STOP_ALL_RE.match(clean):
+            msg = self.halt_everything(include_timers="timer" in clean.lower(), speak=speak)
+            return {"ok": True, "user": clean, "reply": msg, "provider": "local", "latency_ms": 0}
+        loop = self.loop
+        if loop is None:
+            return {"ok": False, "error": "Event loop not ready."}
+
+        async def _run_text():
+            self._turn_seq += 1
+            turn = _TurnState(self._turn_seq, clean)
+            self._active_turn = turn
+            self.processing = True
+            self.current_step = f"Text turn: {clean[:60]}"
+            self._record_activity("user", clean, "text input", status="ok")
+            t0 = time.perf_counter()
+            old_tts = self.tts
+            try:
+                if not speak:
+                    class _SilentTTS:
+                        on_first_play = None
+                        def speak(self, _s): pass
+                        def ack(self, _n): pass
+                        def busy(self): return False
+                        def playing_audio(self): return False
+                        def interrupt(self): return None
+                    self.tts = _SilentTTS()
+                if await self._handle_pending(clean):
+                    rows = self.memory.recent_messages(2)
+                    rep = rows[-1]["content"] if rows and rows[-1]["role"] == "assistant" else "Done."
+                    return {"ok": True, "user": clean, "reply": rep, "provider": "confirm", "latency_ms": int((time.perf_counter() - t0) * 1000)}
+                await self._respond(clean, turn if speak else None)
+                rows = self.memory.recent_messages(2)
+                rep = rows[-1]["content"] if rows and rows[-1]["role"] == "assistant" else ""
+                sm = self.llm.status_summary()
+                return {
+                    "ok": True,
+                    "user": clean,
+                    "reply": rep,
+                    "provider": f"{sm.get('last_provider')}/{sm.get('last_model')}",
+                    "latency_ms": int((time.perf_counter() - t0) * 1000),
+                    "pending": bool(self.pending_action or self.pending_power),
+                }
+            finally:
+                if not speak:
+                    self.tts = old_tts
+                if self._active_turn is turn:
+                    self._active_turn = None
+                    self.processing = False
+                    self.current_step = "Idle"
+
+        fut = asyncio.run_coroutine_threadsafe(_run_text(), loop)
+        try:
+            return fut.result(timeout=timeout)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)[:220]}
 
     def _start_turn_task(self, audio: np.ndarray):
         # Cleanly supersede any prior still-finishing turn (should already be cancelled on barge-in)
@@ -966,10 +1209,10 @@ Saved notes: {notes_n}.
             fast_silence_s = float(self.cfg.get("fast_silence_ms", 480)) / 1000.0
             barge_enabled = bool(self.cfg.get("barge_in", True))
 
-            if self.muted:
+            if self.muted or (str(self.cfg.get("listen_mode") or "always_on").lower() == "ptt" and not self._ptt_held and not capturing):
                 self.mic_level *= 0.6
                 self.speech_active = False
-                self.state = "muted"
+                self.state = "muted" if self.muted else "listening"
                 if capturing:
                     capturing = False
                     cand.clear()
@@ -1179,6 +1422,10 @@ Saved notes: {notes_n}.
                     self.tray.stop()
                 except Exception:
                     pass
+            try:
+                await self.llm.unload()
+            except Exception:
+                pass
             try:
                 await self.llm.close()
             except Exception:

@@ -29,6 +29,7 @@
   "max_history_turns": 8,
 
   "barge_in": true,
+  "listen_mode": "always_on",
   "barge_in_frames_thinking": 4,
   "barge_in_frames_speaking": 6,
   "aec_enabled": true,

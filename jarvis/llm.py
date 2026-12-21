@@ -598,6 +598,18 @@ class LLM:
         data = r.json()
         return ((data.get("message") or {}).get("content") or "").strip()
 
+    async def unload(self):
+        """Best-effort: ask Ollama to unload the local model so its VRAM is freed on shutdown."""
+        try:
+            r = await self.client.post(
+                self.base + "/api/generate",
+                json={"model": self.cfg.get("model", "qwen3.5:4b"), "keep_alive": 0},
+                timeout=5.0,
+            )
+            await r.aread()
+        except Exception:
+            pass
+
     async def close(self):
         try:
             await self.client.aclose()

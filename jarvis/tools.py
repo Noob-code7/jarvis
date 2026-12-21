@@ -1298,3 +1298,243 @@ def computer_control(
         )
     except Exception as exc:  # noqa: BLE001
         return f"Computer action {act} failed: {exc}"
+
+
+# ==========================================================================
+# Brain switching & global emergency stop
+# ==========================================================================
+@reg(
+    "switch_brain",
+    "Switch Jarvis's LLM brain/provider live and persist the setting: e.g. 'local' / 'ollama' / 'offline' (100% local), 'groq', 'gemini', 'openrouter', 'nemotron' / 'custom', or 'hybrid' / 'auto' (API first with local Ollama fallback). Use when the user asks to switch model, brain, provider, or go offline/local.",
+    obj(
+        {
+            "target": {
+                "type": "string",
+                "description": "Target brain: 'ollama' / 'local' / 'offline', 'groq', 'gemini', 'openrouter', 'custom' / 'nemotron', or 'hybrid' / 'fallback'",
+            }
+        },
+        ["target"],
+    ),
+)
+def switch_brain(ctx, target):
+    from .config import save_config
+
+    raw = str(target or "").strip().lower()
+    updates = {}
+    if raw in ("ollama", "local", "offline", "local_only", "qwen", "on device", "on-device"):
+        updates = {"llm_mode": "ollama"}
+        label = f"local Ollama ({ctx.cfg.get('model', 'qwen3.5:4b')})"
+    elif raw in ("groq",):
+        updates = {"llm_mode": "api_with_fallback", "api_provider": "groq"}
+        label = f"Groq ({ctx.cfg.get('groq_model')}) with local fallback"
+    elif raw in ("gemini", "google"):
+        updates = {"llm_mode": "api_with_fallback", "api_provider": "gemini"}
+        label = f"Gemini ({ctx.cfg.get('gemini_model')}) with local fallback"
+    elif raw in ("openrouter", "open router"):
+        updates = {"llm_mode": "api_with_fallback", "api_provider": "openrouter"}
+        label = f"OpenRouter ({ctx.cfg.get('openrouter_model')}) with local fallback"
+    elif raw in ("custom", "nemotron", "nvidia", "nim"):
+        updates = {"llm_mode": "api_with_fallback", "api_provider": "custom"}
+        label = f"Custom/Nemotron ({ctx.cfg.get('custom_model') or 'custom'}) with local fallback"
+    elif raw in ("hybrid", "auto", "cloud", "api", "fallback", "api_with_fallback"):
+        updates = {"llm_mode": "api_with_fallback"}
+        label = f"{ctx.cfg.get('api_provider')} with local Ollama fallback"
+    else:
+        return (
+            f"Unknown brain target {target!r}. Choose: local/ollama, groq, gemini, openrouter, custom/nemotron, or hybrid."
+        )
+    try:
+        new_cfg = save_config(updates)
+        if hasattr(ctx, "reload_config"):
+            ctx.reload_config(new_cfg, getattr(ctx, "secrets", None))
+        else:
+            ctx.cfg.update(new_cfg)
+        chain = ctx.llm.status_summary().get("active_chain", []) if getattr(ctx, "llm", None) else []
+        return f"Switched brain to {label}. Active chain: {' -> '.join(chain)}."
+    except Exception as exc:  # noqa: BLE001
+        return f"Couldn't switch brain: {exc}"
+
+
+@reg(
+    "stop_everything",
+    "Immediately halt everything Jarvis is doing: speech, active LLM generation, pending confirmations, and (if requested) active timers.",
+    obj({"include_timers": {"type": "boolean", "description": "Also cancel active timers (default false)"}}),
+)
+def stop_everything(ctx, include_timers=False):
+    if hasattr(ctx, "halt_everything"):
+        return ctx.halt_everything(include_timers=bool(include_timers), speak=False)
+    return "Stopped."
+
+
+# ==========================================================================
+# Phase 2: Files, PDF, Web Search & arXiv Research
+# ==========================================================================
+@reg(
+    "rename_file",
+    "Rename a file or folder (verifies the rename succeeded). Supports named folders like 'Downloads/old.pdf'.",
+    obj(
+        {
+            "path": {"type": "string", "description": "Existing file or folder path (e.g. 'Downloads/report.pdf')"},
+            "new_name": {"type": "string", "description": "New filename or folder name (without directory)"},
+        },
+        ["path", "new_name"],
+    ),
+)
+def rename_file(ctx, path, new_name):
+    from .automation import rename_file_op
+
+    return rename_file_op(path, new_name)
+
+
+@reg(
+    "move_file",
+    "Move a file or folder to a destination folder/path (e.g. from Downloads to Documents). Verifies the move succeeded.",
+    obj(
+        {
+            "source": {"type": "string", "description": "Source file or folder path"},
+            "destination": {"type": "string", "description": "Destination folder or full path (e.g. 'Documents')"},
+        },
+        ["source", "destination"],
+    ),
+)
+def move_file(ctx, source, destination):
+    from .automation import move_file_op
+
+    return move_file_op(source, destination)
+
+
+@reg(
+    "delete_file",
+    "Safely delete a file or folder by moving it to the Windows Recycle Bin. ALWAYS requires user confirmation first.",
+    obj({"path": {"type": "string", "description": "Path of the file or folder to move to the Recycle Bin"}}, ["path"]),
+)
+def delete_file(ctx, path):
+    from .automation import resolve_user_path, send_to_recycle_bin
+
+    target = resolve_user_path(path)
+    if not target or not target.exists():
+        return f"File or folder not found: {path}"
+    if hasattr(ctx, "request_confirmation"):
+        return ctx.request_confirmation(
+            kind="file:delete",
+            summary=f"move '{target.name}' to Recycle Bin",
+            question=f"Shall I move {target.name} to the Recycle Bin?",
+            execute=lambda p=target: send_to_recycle_bin(p),
+        )
+    return f"Confirmation required to delete {target.name}."
+
+
+@reg(
+    "organize_folder",
+    "Organize loose files in a folder (e.g. 'Downloads' or 'Desktop') into category subfolders (PDFs, Documents, Images, Videos, Audio, Archives, Code, Installers, Other). Use dry_run=true first to preview; dry_run=false requires user confirmation.",
+    obj(
+        {
+            "folder": {"type": "string", "description": "Folder name or path (e.g. 'Downloads', 'Desktop')"},
+            "dry_run": {"type": "boolean", "description": "Preview changes without moving anything (default true)"},
+        },
+        ["folder"],
+    ),
+)
+def organize_folder(ctx, folder, dry_run=True):
+    from .automation import execute_organize_folder, plan_organize_folder
+
+    root, plan, err = plan_organize_folder(folder)
+    if err:
+        return err
+    counts = ", ".join(f"{cat}: {len(fs)}" for cat, fs in sorted(plan.items()))
+    total = sum(len(fs) for fs in plan.values())
+    if dry_run:
+        return f"Preview for {root} ({total} loose file(s)) — {counts}. Ask if the user wants to proceed."
+    if hasattr(ctx, "request_confirmation"):
+        return ctx.request_confirmation(
+            kind="file:organize",
+            summary=f"organize {total} files in {root.name}",
+            question=f"Shall I move {total} files in {root.name} into category folders ({counts})?",
+            execute=lambda r=root, pl=plan: execute_organize_folder(r, pl),
+        )
+    return f"Confirmation required to organize {total} files in {root}."
+
+
+@reg(
+    "read_pdf",
+    "Read and extract text from a local PDF file so you can answer questions about it or summarize it.",
+    obj(
+        {
+            "path": {"type": "string", "description": "PDF path or filename (defaults to Documents if relative)"},
+            "max_pages": {"type": "integer", "description": "Max pages to read (default 10)"},
+        },
+        ["path"],
+    ),
+    slow=True,
+)
+def read_pdf(ctx, path, max_pages=10):
+    from .automation import read_pdf_op
+
+    return read_pdf_op(path, max_pages=max_pages)
+
+
+@reg(
+    "create_pdf",
+    "Create a clean formatted PDF file locally (defaults into Documents if only a filename is given). Verifies file creation.",
+    obj(
+        {
+            "title": {"type": "string", "description": "Document title"},
+            "content": {"type": "string", "description": "Body text of the PDF"},
+            "path": {"type": "string", "description": "Optional filename or path (e.g. 'notes.pdf' or 'Desktop/summary.pdf')"},
+        },
+        ["title", "content"],
+    ),
+)
+def create_pdf(ctx, title, content, path=""):
+    from .automation import create_pdf_op
+
+    return create_pdf_op(path, title, content)
+
+
+@reg(
+    "web_search",
+    "Search the web headlessly (no browser hijack) and return titles, URLs, and snippets for answering questions or doing research.",
+    obj(
+        {
+            "query": {"type": "string", "description": "Search query"},
+            "max_results": {"type": "integer", "description": "Number of results (1-10, default 5)"},
+        },
+        ["query"],
+    ),
+    slow=True,
+)
+def web_search(ctx, query, max_results=5):
+    from .automation import web_search_op
+
+    return web_search_op(query, max_results=max_results)
+
+
+@reg(
+    "fetch_page",
+    "Fetch a web page URL and extract its readable text for summarization or research.",
+    obj({"url": {"type": "string", "description": "URL to read"}}, ["url"]),
+    slow=True,
+)
+def fetch_page(ctx, url):
+    from .automation import fetch_page_op
+
+    return fetch_page_op(url)
+
+
+@reg(
+    "search_papers",
+    "Search academic research papers on arXiv (free, no key). Returns titles, authors, dates, summaries, and links. Optionally save the brief locally as .md or .pdf in Documents via save_as.",
+    obj(
+        {
+            "query": {"type": "string", "description": "Research topic or paper query"},
+            "max_results": {"type": "integer", "description": "Number of papers (1-10, default 5)"},
+            "save_as": {"type": "string", "description": "Optional filename to save brief in Documents (e.g. 'rag_papers.pdf' or 'rag_papers.md')"},
+        },
+        ["query"],
+    ),
+    slow=True,
+)
+def search_papers(ctx, query, max_results=5, save_as=""):
+    from .automation import search_papers_op
+
+    return search_papers_op(query, max_results=max_results, save_as=save_as)

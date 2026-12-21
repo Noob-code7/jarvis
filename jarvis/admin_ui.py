@@ -144,6 +144,22 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     <div class="stat"><div class="k">AEC / Barge-ins</div><div class="v" id="stAec">-</div></div>
   </div>
 
+  <!-- 0. TEXT COMMAND BACKUP & LIVE ACTIVITY -->
+  <div class="card">
+    <h2>Text Command Backup &amp; Live Step <span id="stStep" class="badge">Idle</span></h2>
+    <div class="key-row" style="margin-bottom:8px;">
+      <input type="text" id="chatInput" placeholder="Type any command or question (e.g. 'Open C drive', 'Switch to local', 'Stop everything')..." onkeydown="if(event.key==='Enter')sendChat()">
+      <label style="display:flex;align-items:center;gap:4px;white-space:nowrap;color:var(--text);font-size:12px;">
+        <input type="checkbox" id="chatSpeak" checked> Speak
+      </label>
+      <button class="primary" onclick="sendChat()">Send</button>
+      <button class="danger" onclick="stopAll()">Stop All</button>
+    </div>
+    <div id="chatReply" class="test-msg" style="margin-bottom:8px;"></div>
+    <div id="pendingBox" class="banner" style="margin-bottom:8px;"></div>
+    <pre id="activityFeed" class="logs" style="max-height:170px;">Waiting for activity...</pre>
+  </div>
+
   <!-- 1. LLM ROUTING -->
   <div class="card">
     <h2>Brain &amp; Routing Mode</h2>
@@ -379,6 +395,14 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       <div class="field"><label for="interrupt_fade_ms">Interrupt Fade-out (ms)</label><input type="number" min="5" max="150" step="5" id="interrupt_fade_ms"></div>
       <div class="field"><label for="mute_key">Mute Hotkey (restart to apply)</label><input type="text" id="mute_key"></div>
       <div class="field"><label for="cdp_port">Browser CDP Port</label><input type="number" min="1024" max="65535" id="cdp_port"></div>
+      <div class="field">
+        <label for="listen_mode">Listen Mode (applies live)</label>
+        <select id="listen_mode">
+          <option value="always_on">Always On (Live Call)</option>
+          <option value="wake_word">Wake Word ("Hey Jarvis")</option>
+          <option value="ptt">Push-to-Talk (hold Mute Key / F9)</option>
+        </select>
+      </div>
       <div class="check"><input type="checkbox" id="barge_in"><label for="barge_in">Allow Barge-in Interrupt</label></div>
       <div class="check"><input type="checkbox" id="aec_enabled"><label for="aec_enabled">Acoustic Echo Cancellation (AEC)</label></div>
       <div class="check"><input type="checkbox" id="chime"><label for="chime">Mute / Timer Chimes</label></div>
@@ -408,7 +432,7 @@ const CFG_KEYS = [
   "vad_threshold_idle","vad_threshold_barge","echo_guard_ratio",
   "barge_in_frames_speaking","barge_in_frames_thinking",
   "silence_ms","fast_silence_ms","interrupt_fade_ms","mute_key","cdp_port",
-  "barge_in","aec_enabled","chime"
+  "barge_in","listen_mode","aec_enabled","chime"
 ];
 const NUM_KEYS = new Set([
   "api_timeout_s","temperature","max_reply_tokens","num_ctx","max_history_turns",
@@ -615,9 +639,79 @@ async function loadStatus() {
     document.getElementById("stMic").textContent = "VAD " + Number(s.vad_prob || 0).toFixed(2) + " • RMS " + Number(s.level || 0).toFixed(3);
     document.getElementById("stAec").textContent = (s.aec_active ? Number(s.aec_erle_db || 0).toFixed(1) + " dB" : "off") + " • " + (s.barge_ins || 0) + " cuts";
     document.getElementById("btnMute").textContent = s.muted ? "Unmute (F9)" : "Mute (F9)";
+    document.getElementById("stStep").textContent = s.current_step || "Idle";
+    const pbox = document.getElementById("pendingBox");
+    if (s.pending_confirm) {
+      pbox.className = "banner err";
+      pbox.textContent = "Awaiting confirmation: " + s.pending_confirm + " — reply 'yes' or 'no' (voice or text).";
+    } else {
+      pbox.className = "banner";
+    }
   } catch (e) {
     document.getElementById("stateDot").className = "dot off";
     document.getElementById("stState").textContent = "OFFLINE";
+  }
+}
+
+async function loadActivity() {
+  try {
+    const r = await fetch("/api/activity");
+    const d = await r.json();
+    const lines = (d.items || []).map(ev => {
+      const st = ev.status ? "[" + ev.status + "] " : "";
+      const det = ev.detail ? " — " + ev.detail : "";
+      return ev.ts + " " + ev.kind.toUpperCase() + " " + st + ev.summary + det;
+    });
+    const el = document.getElementById("activityFeed");
+    el.textContent = lines.join("\n") || "No activity yet this session.";
+    el.scrollTop = el.scrollHeight;
+  } catch (e) {}
+}
+
+async function sendChat() {
+  const inp = document.getElementById("chatInput");
+  const text = inp.value.trim();
+  if (!text) return;
+  const speak = document.getElementById("chatSpeak").checked;
+  const out = document.getElementById("chatReply");
+  out.className = "test-msg";
+  out.textContent = "Sending...";
+  inp.value = "";
+  try {
+    const r = await fetch("/api/chat", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({text, speak})
+    });
+    const d = await r.json();
+    if (d.ok) {
+      out.className = "test-msg ok";
+      out.textContent = "Jarvis (" + (d.provider || "?") + ", " + (d.latency_ms || 0) + " ms): " + (d.reply || "(done)");
+    } else {
+      out.className = "test-msg err";
+      out.textContent = "Error: " + (d.error || "failed");
+    }
+    await loadStatus();
+    await loadActivity();
+  } catch (e) {
+    out.className = "test-msg err";
+    out.textContent = "Error: " + e;
+  }
+}
+
+async function stopAll() {
+  try {
+    const r = await fetch("/api/stop-all", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({include_timers: false})
+    });
+    const d = await r.json();
+    showBanner(d.message || "Stopped everything.", true);
+    await loadStatus();
+    await loadActivity();
+  } catch (e) {
+    showBanner("Stop failed: " + e, false);
   }
 }
 
@@ -650,7 +744,8 @@ for (const k of CFG_KEYS) {
 }
 
 loadAll();
-setInterval(loadStatus, 1500);
+loadActivity();
+setInterval(() => { loadStatus(); loadActivity(); }, 1500);
 </script>
 </body>
 </html>

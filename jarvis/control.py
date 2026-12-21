@@ -88,6 +88,13 @@ def start_control_server(ctx, log, port: int):
                 "processing": bool(getattr(ctx, "processing", False)),
                 "speech": bool(getattr(ctx, "speech_active", False)),
                 "state": str(getattr(ctx, "state", "listening")),
+                "current_step": str(getattr(ctx, "current_step", "Idle")),
+                "listen_mode": str(ctx.cfg.get("listen_mode") or "always_on"),
+                "pending_confirm": (
+                    (getattr(ctx, "pending_action", None) or {}).get("summary")
+                    or getattr(ctx, "pending_power", None)
+                    or ""
+                ),
                 "level": round(float(getattr(ctx, "mic_level", 0.0) or 0.0), 4),
                 "vad_prob": round(float(getattr(ctx, "vad_prob", 0.0) or 0.0), 3),
                 "far_rms": round(float(getattr(ctx, "far_rms", 0.0) or 0.0), 4),
@@ -125,6 +132,20 @@ def start_control_server(ctx, log, port: int):
                     except Exception:
                         lines = []
                 self._send_json(200, {"lines": lines})
+            elif path == "/api/activity":
+                items = ctx.get_activity(60) if hasattr(ctx, "get_activity") else []
+                self._send_json(
+                    200,
+                    {
+                        "current_step": str(getattr(ctx, "current_step", "Idle")),
+                        "pending_confirm": (
+                            (getattr(ctx, "pending_action", None) or {}).get("summary")
+                            or getattr(ctx, "pending_power", None)
+                            or ""
+                        ),
+                        "items": items,
+                    },
+                )
             else:
                 self._send_json(404, {"error": "not found"})
 
@@ -190,6 +211,23 @@ def start_control_server(ctx, log, port: int):
                     override_base_url=body.get("base_url"),
                 )
                 self._send_json(200, res)
+            elif path == "/api/chat":
+                body = self._read_json()
+                text = str(body.get("text") or "").strip()
+                speak = bool(body.get("speak", True))
+                if not hasattr(ctx, "submit_text_sync"):
+                    self._send_json(501, {"ok": False, "error": "Text input not supported."})
+                    return
+                res = ctx.submit_text_sync(text, speak=speak)
+                self._send_json(200 if res.get("ok") else 400, res)
+            elif path == "/api/stop-all":
+                body = self._read_json()
+                inc_timers = bool(body.get("include_timers", False))
+                if hasattr(ctx, "halt_everything"):
+                    msg = ctx.halt_everything(include_timers=inc_timers, speak=False)
+                else:
+                    msg = "Stopped."
+                self._send_json(200, {"ok": True, "message": msg})
             else:
                 self._send_json(404, {"error": "not found"})
 

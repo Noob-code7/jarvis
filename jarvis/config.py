@@ -29,7 +29,7 @@ DEFAULTS = {
     "api_timeout_s": 20.0,
     "reasoning_effort": "low",  # "default" | "none" | "low" | "medium" | "high"
     "num_ctx": 8192,
-    "keep_alive": -1,
+    "keep_alive": 300,
     "temperature": 0.65,
     "top_p": 0.95,
     "top_k": 60,
@@ -39,6 +39,7 @@ DEFAULTS = {
     "max_reply_tokens": 512,
     "max_history_turns": 8,
     "barge_in": True,
+    "listen_mode": "always_on",  # "always_on" | "wake_word" | "ptt"
     "barge_in_frames_thinking": 4,
     "barge_in_frames_speaking": 6,
     "aec_enabled": True,
